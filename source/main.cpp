@@ -6,7 +6,9 @@
 #include <switch.h>
 
 #define SAVE_FILE_PATH "sdmc:/buttonbreak_highscore.txt"
-#define MAX_LOCAL_PLAYERS 4
+#define CHALLENGE_SAVE_PATH "sdmc:/buttonbreak_challenge.txt"
+#define MAX_LOCAL_PLAYERS 8
+#define CHALLENGE_DURATION_SEC 10.0
 
 static const char* getButtonName(u64 kDown) {
     if (kDown & HidNpadButton_A) return "A Button";
@@ -30,7 +32,7 @@ static const char* getButtonName(u64 kDown) {
     if (kDown & HidNpadButton_RightSL) return "Right SL Button";
     if (kDown & HidNpadButton_RightSR) return "Right SR Button";
     if (kDown & HidNpadButton_HandheldLeftB) return "Handheld Left B Button";
-    if (kDown & HidNpadButton_Palma) return "Poke Ball Plus Button";
+    if (kDown & HidNpadButton_Palma) return "Poké Ball Plus Button";
     if (kDown & HidNpadButton_LagonCLeft) return "N64 C-Left Button";
     if (kDown & HidNpadButton_LagonCUp) return "N64 C-Up Button";
     if (kDown & HidNpadButton_LagonCRight) return "N64 C-Right Button";
@@ -43,16 +45,30 @@ static void printScoreLine(
     const std::array<bool, MAX_LOCAL_PLAYERS>& localConnected,
     int totalPresses)
 {
-    bool multiPlayer = localConnected.at(1) || localConnected.at(2) || localConnected.at(3);
-    if (!multiPlayer) {
+    bool anyExtraLocal = false;
+    for (int i = 1; i < MAX_LOCAL_PLAYERS; i++) {
+        if (localConnected.at(i)) {
+            anyExtraLocal = true;
+            break;
+        }
+    }
+
+    if (!anyExtraLocal) {
         printf("You mashed %d Buttons!\n", localPresses.at(0));
         return;
     }
 
     printf("P1: %d", localPresses.at(0));
+    int printedCount = 1;
     for (int i = 1; i < MAX_LOCAL_PLAYERS; i++) {
         if (localConnected.at(i)) {
-            printf(" | P%d: %d", i + 1, localPresses.at(i));
+            if (printedCount == 4) {
+                printf("\nP%d: %d", i + 1, localPresses.at(i));
+            }
+            else {
+                printf(" | P%d: %d", i + 1, localPresses.at(i));
+            }
+            printedCount++;
         }
     }
     printf(" | Total: %d\n", totalPresses);
@@ -82,6 +98,46 @@ static void sendRumbleToPlayer(
     }
 }
 
+static void triggerAllRumble(
+    const std::array<PadState, MAX_LOCAL_PLAYERS>& pads,
+    const std::array<bool, MAX_LOCAL_PLAYERS>& localConnected,
+    const std::array<std::array<HidVibrationDeviceHandle, 2>, MAX_LOCAL_PLAYERS>& rumbleStandard,
+    const std::array<std::array<HidVibrationDeviceHandle, 1>, MAX_LOCAL_PLAYERS>& rumbleJoyLeft,
+    const std::array<std::array<HidVibrationDeviceHandle, 1>, MAX_LOCAL_PLAYERS>& rumbleJoyRight,
+    const std::array<HidVibrationDeviceHandle, 2>& rumbleHandheld,
+    const std::array<HidVibrationValue, 2>& rumbleValuesOn,
+    const std::array<HidVibrationValue, 2>& rumbleValuesOff,
+    u64 durationNs)
+{
+    for (int i = 0; i < MAX_LOCAL_PLAYERS; i++) {
+        if (localConnected.at(i)) {
+            sendRumbleToPlayer(
+                pads.at(i),
+                rumbleStandard.at(i),
+                rumbleJoyLeft.at(i),
+                rumbleJoyRight.at(i),
+                rumbleHandheld,
+                rumbleValuesOn,
+                i == 0);
+        }
+    }
+
+    svcSleepThread(durationNs);
+
+    for (int i = 0; i < MAX_LOCAL_PLAYERS; i++) {
+        if (localConnected.at(i)) {
+            sendRumbleToPlayer(
+                pads.at(i),
+                rumbleStandard.at(i),
+                rumbleJoyLeft.at(i),
+                rumbleJoyRight.at(i),
+                rumbleHandheld,
+                rumbleValuesOff,
+                i == 0);
+        }
+    }
+}
+
 int main(int argc, char* argv[])
 {
     consoleInit(NULL);
@@ -94,18 +150,32 @@ int main(int argc, char* argv[])
 
     std::array<PadState, MAX_LOCAL_PLAYERS> pads;
     padInitialize(&pads.at(0), HidNpadIdType_No1, HidNpadIdType_Handheld);
-    padInitialize(&pads.at(1), HidNpadIdType_No2);
-    padInitialize(&pads.at(2), HidNpadIdType_No3);
-    padInitialize(&pads.at(3), HidNpadIdType_No4);
+    for (int i = 1; i < MAX_LOCAL_PLAYERS; i++) {
+        padInitialize(&pads.at(i), (HidNpadIdType)(HidNpadIdType_No1 + i));
+    }
 
-    std::array<int, MAX_LOCAL_PLAYERS> localPresses = { 0, 0, 0, 0 };
-    std::array<bool, MAX_LOCAL_PLAYERS> wasLocalConnected = { true, false, false, false };
+    std::array<int, MAX_LOCAL_PLAYERS> localPresses = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    std::array<bool, MAX_LOCAL_PLAYERS> wasLocalConnected = { true, false, false, false, false, false, false, false };
     int highScore = 0;
+    int challengeHighScore = 0;
+
+    bool challengeMode = false;
+    bool challengeTimerRunning = false;
+    bool challengeFinished = false;
+    u64 challengeStartTick = 0;
+    int lastDisplayedSecond = 10;
+    bool toggleComboWasHeld = false;
 
     FILE* readFile = fopen(SAVE_FILE_PATH, "r");
     if (readFile != NULL) {
         fscanf(readFile, "%d", &highScore);
         fclose(readFile);
+    }
+
+    FILE* readChallenge = fopen(CHALLENGE_SAVE_PATH, "r");
+    if (readChallenge != NULL) {
+        fscanf(readChallenge, "%d", &challengeHighScore);
+        fclose(readChallenge);
     }
 
     std::array<const char*, 7> bgColors = {
@@ -142,19 +212,20 @@ int main(int argc, char* argv[])
     std::array<HidVibrationValue, 2> rumbleValuesOff = {};
     memset(rumbleValuesOff.data(), 0, sizeof(rumbleValuesOff));
 
-    printf("ButtonBreakSwitch (v0.8.0)\n");
+    printf("ButtonBreakSwitch (v1.0.0)\n");
     printf("Created by StrongEnough\n");
     printf("----------------------------\n");
-    printf("High Score: %d\n", highScore);
+    printf("High Score: %d | 10s Challenge Best: %d\n", highScore, challengeHighScore);
     printf("----------------------------\n");
-    printf("Hold + and - together to exit.\n");
-    printf("Hold ZL and R together to pair/split controllers.\n");
+    printf("Hold + and - to exit. | Hold ZL + R for Controllers.\n");
+    printf("Hold L + ZL for 10s Challenge.\n");
 
     while (appletMainLoop())
     {
         bool anyPressed = false;
         bool shouldExit = false;
-        std::array<bool, MAX_LOCAL_PLAYERS> localConnected = { true, false, false, false };
+        bool toggleComboHeldNow = false;
+        std::array<bool, MAX_LOCAL_PLAYERS> localConnected = { true, false, false, false, false, false, false, false };
 
         for (int i = 0; i < MAX_LOCAL_PLAYERS; i++) {
             padUpdate(&pads.at(i));
@@ -189,27 +260,128 @@ int main(int argc, char* argv[])
                 arg.hdr.enable_permit_joy_dual = true;
                 hidLaShowControllerSupportForSystem(NULL, &arg, false);
             }
-
+            if ((kHeld & (HidNpadButton_L | HidNpadButton_ZL)) == (HidNpadButton_L | HidNpadButton_ZL)) {
+                toggleComboHeldNow = true;
+            }
             const char* btnName = getButtonName(kDown);
-            if (btnName != NULL) {
+            if (btnName != NULL && !challengeFinished) {
                 localConnected.at(i) = true;
                 localPresses.at(i)++;
                 anyPressed = true;
-                printf("--------------------------------\n[P%d] You pressed the %s!\n", i + 1, btnName);
+                if (!challengeMode) {
+                    printf("--------------------------------\n[P%d] You pressed the %s!\n", i + 1, btnName);
+                }
             }
         }
-
         if (shouldExit)
             break;
-
-        if (anyPressed) {
+        if (toggleComboHeldNow && !toggleComboWasHeld) {
+            for (int i = 0; i < MAX_LOCAL_PLAYERS; i++) {
+                localPresses.at(i) = 0;
+            }
+            challengeTimerRunning = false;
+            challengeFinished = false;
+            lastDisplayedSecond = 10;
+            if (!challengeMode) {
+                challengeMode = true;
+                printf("\x1b[44m\x1b[37m\x1b[2J\x1b[H");
+                printf("=== 10-SECOND CHALLENGE MODE ===\n");
+                printf("10s Best: %d\n", challengeHighScore);
+                printf("--------------------------------\n");
+                printf("Press ANY button to start the 10s timer!\n");
+                printf("(Hold L + ZL again to return to Normal Mode)\n");
+            }
+            else {
+                challengeMode = false;
+                currentColorIndex = 0;
+                printf("\x1b[40m\x1b[37m\x1b[2J\x1b[H");
+                printf("=== NORMAL MODE ===\n");
+                printf("High Score: %d\n", highScore);
+                printf("--------------------------------\n");
+                printf("Start mashing!\n");
+            }
+        }
+        toggleComboWasHeld = toggleComboHeldNow;
+        if (challengeMode && !challengeFinished) {
+            if (anyPressed && !challengeTimerRunning) {
+                challengeTimerRunning = true;
+                challengeStartTick = armGetSystemTick();
+                printf("GO! MASH FAST!\n");
+            }
+            if (challengeTimerRunning) {
+                u64 elapsedNs = armTicksToNs(armGetSystemTick() - challengeStartTick);
+                double elapsedSec = (double)elapsedNs / 1000000000.0;
+                double remainingSec = CHALLENGE_DURATION_SEC - elapsedSec;
+                if (remainingSec <= 0.0) {
+                    challengeTimerRunning = false;
+                    challengeFinished = true;
+                    int totalPresses = 0;
+                    int bestScore = localPresses.at(0);
+                    int winnerIndex = 0;
+                    for (int i = 0; i < MAX_LOCAL_PLAYERS; i++) {
+                        totalPresses += localPresses.at(i);
+                        if (localPresses.at(i) > bestScore) {
+                            bestScore = localPresses.at(i);
+                            winnerIndex = i;
+                        }
+                    }
+                    bool isNewRecord = false;
+                    if (totalPresses > challengeHighScore) {
+                        challengeHighScore = totalPresses;
+                        isNewRecord = true;
+                        FILE* writeChallenge = fopen(CHALLENGE_SAVE_PATH, "w");
+                        if (writeChallenge != NULL) {
+                            fprintf(writeChallenge, "%d", challengeHighScore);
+                            fclose(writeChallenge);
+                        }
+                    }
+                    printf("\x1b[42m\x1b[37m\x1b[2J\x1b[H");
+                    printf("========= TIME'S UP! =========\n");
+                    if (isNewRecord) {
+                        printf("*** NEW 10s RECORD: %d! ***\n", challengeHighScore);
+                    }
+                    else {
+                        printf("10s Challenge Best: %d\n", challengeHighScore);
+                    }
+                    printf("------------------------------\n");
+                    printScoreLine(localPresses, localConnected, totalPresses);
+                    printf("------------------------------\n");
+                    bool multiPlayer = localConnected.at(1) || localConnected.at(2) || localConnected.at(3) ||
+                        localConnected.at(4) || localConnected.at(5) || localConnected.at(6) || localConnected.at(7);
+                    if (multiPlayer) {
+                        printf("WINNER: Player %d (%d presses)!\n", winnerIndex + 1, bestScore);
+                    }
+                    else {
+                        printf("Speed: %.1f buttons/sec!\n", (double)totalPresses / CHALLENGE_DURATION_SEC);
+                    }
+                    printf("------------------------------\n");
+                    printf("Hold L + ZL to return to Normal Mode.\n");
+                    consoleUpdate(NULL);
+                    triggerAllRumble(
+                        pads, localConnected,
+                        rumbleStandard, rumbleJoyLeft, rumbleJoyRight, rumbleHandheld,
+                        rumbleValuesOn, rumbleValuesOff, 250000000ULL);
+                }
+                else {
+                    int wholeSec = (int)remainingSec + 1;
+                    if (anyPressed || wholeSec != lastDisplayedSecond) {
+                        lastDisplayedSecond = wholeSec;
+                        int totalPresses = 0;
+                        for (int i = 0; i < MAX_LOCAL_PLAYERS; i++) {
+                            totalPresses += localPresses.at(i);
+                        }
+                        printf("[%.1fs left] ", remainingSec);
+                        printScoreLine(localPresses, localConnected, totalPresses);
+                    }
+                }
+            }
+        }
+        else if (!challengeMode && anyPressed) {
             int totalPresses = 0;
             for (int i = 0; i < MAX_LOCAL_PLAYERS; i++) {
                 totalPresses += localPresses.at(i);
             }
-
             printScoreLine(localPresses, localConnected, totalPresses);
-
             if (totalPresses > highScore) {
                 highScore = totalPresses;
                 FILE* writeFile = fopen(SAVE_FILE_PATH, "w");
@@ -218,43 +390,19 @@ int main(int argc, char* argv[])
                     fclose(writeFile);
                 }
             }
-
             if (totalPresses % 100 == 0) {
                 printf("%s\x1b[2J\x1b[H", bgColors.at(currentColorIndex));
                 currentColorIndex = (currentColorIndex + 1) % (int)bgColors.size();
-
-                printf("Hold + and - together to exit. | Hold ZL + R for Controllers.\n");
+                printf("Hold + and - to exit. | Hold ZL + R for Controllers. | Hold L + ZL for Challenge\n");
                 printf("--------------------------------\n");
                 printf("High Score: %d\n", highScore);
                 printf("--------------------------------\n");
                 printScoreLine(localPresses, localConnected, totalPresses);
                 consoleUpdate(NULL);
-
-                for (int i = 0; i < MAX_LOCAL_PLAYERS; i++) {
-                    if (localConnected.at(i)) {
-                        sendRumbleToPlayer(
-                            pads.at(i),
-                            rumbleStandard.at(i),
-                            rumbleJoyLeft.at(i),
-                            rumbleJoyRight.at(i),
-                            rumbleHandheld,
-                            rumbleValuesOn,
-                            i == 0);
-                    }
-                }
-                svcSleepThread(120000000ULL);
-                for (int i = 0; i < MAX_LOCAL_PLAYERS; i++) {
-                    if (localConnected.at(i)) {
-                        sendRumbleToPlayer(
-                            pads.at(i),
-                            rumbleStandard.at(i),
-                            rumbleJoyLeft.at(i),
-                            rumbleJoyRight.at(i),
-                            rumbleHandheld,
-                            rumbleValuesOff,
-                            i == 0);
-                    }
-                }
+                triggerAllRumble(
+                    pads, localConnected,
+                    rumbleStandard, rumbleJoyLeft, rumbleJoyRight, rumbleHandheld,
+                    rumbleValuesOn, rumbleValuesOff, 120000000ULL);
             }
         }
         consoleUpdate(NULL);

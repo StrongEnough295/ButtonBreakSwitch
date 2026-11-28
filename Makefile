@@ -45,7 +45,7 @@ INCLUDES	:=	include
 
 APP_TITLE	:=	ButtonBreakSwitch
 APP_AUTHOR	:=	StrongEnough
-APP_VERSION	:=	0.8.0
+APP_VERSION	:=	1.0.0
 
 #ROMFS	:=	romfs
 
